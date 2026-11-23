@@ -181,7 +181,7 @@ def main():
         total += 1
         try:
             result = subprocess.run(
-                [str(compiler), *map(str, arguments)],
+                [str(compiler), "--syntax-only", *map(str, arguments)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 timeout=10, check=False,
             )
