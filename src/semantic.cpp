@@ -23,27 +23,9 @@ using Node = antlr4::tree::TerminalNode;
     throw SourceError(token->getLine(), token->getCharPositionInLine(), message);
 }
 
-struct Type {
-    std::string base;
-    std::vector<size_t> dims{}; // Zero denotes the omitted outer extent of a parameter.
-
-    bool scalar(const std::string& name) const { return dims.empty() && base == name; }
-    bool numeric() const { return dims.empty() && base != "bool" && base != "void"; }
-
-    std::string name() const {
-        std::string result = base;
-        for (auto d : dims) result += "[" + (d ? std::to_string(d) : "") + "]";
-        return result;
-    }
-
-    bool accepts(const Type& actual) const {
-        if (base != actual.base || dims.size() != actual.dims.size()) return false;
-        for (size_t i = 0; i < dims.size(); ++i) {
-            if (dims[i] != 0 && dims[i] != actual.dims[i]) return false;
-        }
-        return true;
-    }
-};
+using ir::Type;
+using ir::Initializer;
+using ir::Op;
 
 void expect(const Type& wanted, const Type& actual, Token* token) {
     if (!wanted.accepts(actual)) {
@@ -108,8 +90,6 @@ Literal literal(Token* token, const std::string& sign = "") {
     return {{"bool"}, text};
 }
 
-using Initializer = std::vector<std::pair<size_t, std::string>>;
-
 void initScalar(P::ConstInitValContext* ctx, const Type& type, size_t offset, Initializer& values) {
     auto exp = ctx->constExp();
     if (!exp) fail(ctx->getStart(), "expected a scalar initializer");
@@ -161,20 +141,22 @@ struct ArrayWrites {
 
 class Frontend {
 public:
-    std::string compile(P::CompUnitContext* tree);
+    ir::Program compile(P::CompUnitContext* tree);
 
 private:
     using Scope = std::unordered_map<std::string, Symbol>;
     std::vector<Scope> scopes{1};
     std::unordered_map<std::string, Signature> functions;
-    std::ostringstream globals, code;
+    ir::Program program;
     Type result{"void"};
     size_t nextSlot = 0, nextLabel = 0;
     std::vector<std::pair<std::string, std::string>> loops; // continue, break
     std::vector<ArrayWrites> writes;
     std::vector<std::pair<size_t, Token*>> constArguments;
 
-    void emit(const std::string& instruction) { code << "  " << instruction << '\n'; }
+    void emit(Op op, const std::string& arg = {}, const Type& type = {}, size_t arity = 0) {
+        program.functions.back().code.push_back({op, arg, type, arity});
+    }
     std::string label() { return "L" + std::to_string(nextLabel++); }
     Symbol bind(Node* id, Type type, bool constant, std::optional<size_t> arrayParam = {});
     void checkConstArguments();
@@ -190,7 +172,7 @@ private:
     Type push(const Literal& value);
 };
 
-std::string Frontend::compile(P::CompUnitContext* tree) {
+ir::Program Frontend::compile(P::CompUnitContext* tree) {
     for (const std::string base : {"int", "float", "double", "char", "bool"}) {
         Parameter value{{base}, {}};
         functions.emplace("print_" + base, Signature{{"void"}, {value}});
@@ -203,7 +185,7 @@ std::string Frontend::compile(P::CompUnitContext* tree) {
     }
     if (!functions.count("main")) fail(tree->EOF()->getSymbol(), "missing int main()");
     checkConstArguments();
-    return "cact-ir 1\n" + globals.str() + code.str();
+    return std::move(program);
 }
 
 // Array arguments alias the caller's storage. Propagate writes along forwarding
@@ -265,11 +247,13 @@ void Frontend::define(Node* id, const Type& type, bool constant, P::ConstInitVal
             initArray(init, type, 0, 0, capacity, values);
         }
     }
-    auto& out = scopes.size() == 1 ? globals : code;
-    out << (scopes.size() == 1 ? "global " : "  local ") << symbol.slot << ' '
-        << type.name() << (constant ? " const" : " var");
-    for (const auto& [index, value] : values) out << ' ' << index << '=' << value;
-    out << '\n';
+    ir::Object object{symbol.slot, type, constant, std::move(values)};
+    if (scopes.size() == 1) {
+        program.globals.push_back(std::move(object));
+    } else {
+        program.functions.back().locals.emplace(symbol.slot, std::move(object));
+        emit(Op::Local, symbol.slot);
+    }
 }
 
 void Frontend::function(P::FuncDefContext* ctx) {
@@ -278,7 +262,7 @@ void Frontend::function(P::FuncDefContext* ctx) {
     Signature signature{result, {}};
     scopes.emplace_back();
     nextSlot = nextLabel = 0;
-    code << "func " << name << ' ' << result.name();
+    program.functions.push_back({name, result.base});
     if (auto list = ctx->funcFParams()) {
         for (auto param : list->funcFParam()) {
             auto type = declaredType(param->bType()->getText(), param->IntConst());
@@ -293,10 +277,9 @@ void Frontend::function(P::FuncDefContext* ctx) {
             }
             auto symbol = bind(param->Ident(), type, false, arrayParam);
             signature.params.push_back({type, arrayParam});
-            code << ' ' << symbol.slot << ' ' << type.name();
+            program.functions.back().params.push_back({symbol.slot, type});
         }
     }
-    code << '\n';
     if (name == "main" && (!result.scalar("int") || !signature.params.empty())) {
         fail(ctx->Ident()->getSymbol(), "main must have signature int main()");
     }
@@ -307,9 +290,8 @@ void Frontend::function(P::FuncDefContext* ctx) {
     bool returns = block(ctx->block());
     if (!returns) {
         if (!result.scalar("void")) fail(ctx->block()->getStop(), "a path in '" + name + "' has no return");
-        emit("ret");
+        emit(Op::Ret);
     }
-    code << "end\n";
     scopes.pop_back();
 }
 
@@ -336,49 +318,49 @@ bool Frontend::statement(P::StmtContext* ctx) {
             if (result.scalar("void")) fail(start, "void function cannot return an expression");
             expect(result, expression(exp), exp->getStart());
         } else if (!result.scalar("void")) fail(start, "missing return value");
-        emit("ret");
+        emit(Op::Ret);
         return true;
     }
     if (keyword == "if") {
         const auto otherwise = label();
         expect({"bool"}, expression(ctx->cond()), ctx->cond()->getStart());
-        emit("brfalse " + otherwise);
+        emit(Op::BrFalse, otherwise);
         bool thenReturns = statement(ctx->stmt(0));
         if (ctx->stmt().size() == 1) {
-            emit("label " + otherwise);
+            emit(Op::Label, otherwise);
             return false;
         }
         const auto end = label();
-        if (!thenReturns) emit("jump " + end);
-        emit("label " + otherwise);
+        if (!thenReturns) emit(Op::Jump, end);
+        emit(Op::Label, otherwise);
         bool elseReturns = statement(ctx->stmt(1));
-        if (!thenReturns) emit("label " + end);
+        if (!thenReturns) emit(Op::Label, end);
         return thenReturns && elseReturns;
     }
     if (keyword == "while") {
         const auto head = label(), end = label();
-        emit("label " + head);
+        emit(Op::Label, head);
         expect({"bool"}, expression(ctx->cond()), ctx->cond()->getStart());
-        emit("brfalse " + end);
+        emit(Op::BrFalse, end);
         loops.emplace_back(head, end);
         statement(ctx->stmt(0));
         loops.pop_back();
-        emit("jump " + head);
-        emit("label " + end);
+        emit(Op::Jump, head);
+        emit(Op::Label, end);
         return false;
     }
     if (keyword == "break" || keyword == "continue") {
         if (loops.empty()) fail(start, "'" + keyword + "' outside a loop");
-        emit("jump " + (keyword == "break" ? loops.back().second : loops.back().first));
+        emit(Op::Jump, keyword == "break" ? loops.back().second : loops.back().first);
     } else if (ctx->lVal()) {
         auto target = address(ctx->lVal());
         if (target.constant) fail(start, "assignment to a constant");
         if (!target.type.dims.empty()) fail(start, "cannot assign a whole array");
         if (target.arrayParam) writes[*target.arrayParam].written = true;
         expect(target.type, expression(ctx->exp()), ctx->exp()->getStart());
-        emit("store");
+        emit(Op::Store, {}, target.type);
     } else if (ctx->exp() && !expression(ctx->exp()).scalar("void")) {
-        emit("drop");
+        emit(Op::Drop);
     }
     return false;
 }
@@ -389,12 +371,12 @@ Symbol Frontend::address(P::LValContext* ctx) {
         auto it = scope->find(name);
         if (it == scope->end()) continue;
         auto symbol = it->second;
-        emit("addr " + symbol.slot);
+        emit(Op::Addr, symbol.slot);
         for (auto index : ctx->exp()) {
             if (symbol.type.dims.empty()) fail(index->getStart(), "too many indices for '" + name + "'");
             expect({"int"}, expression(index), index->getStart());
             symbol.type.dims.erase(symbol.type.dims.begin());
-            emit("index");
+            emit(Op::Index, {}, symbol.type);
         }
         return symbol;
     }
@@ -417,12 +399,12 @@ Type Frontend::call(P::FuncCallContext* ctx) {
             if (origin.arrayParam) writes[*param.arrayParam].callers.push_back(*origin.arrayParam);
         }
     }
-    emit("call " + name);
+    emit(Op::Call, name, signature.result, args.size());
     return signature.result;
 }
 
 Type Frontend::push(const Literal& value) {
-    emit("push " + value.type.name() + " " + value.value);
+    emit(Op::Push, value.value, value.type);
     return value.type;
 }
 
@@ -432,7 +414,7 @@ Type Frontend::expression(Rule* ctx, Symbol* origin) {
         return push(literal(ctx->getStart()));
     case P::RuleLVal: {
         auto value = address(static_cast<P::LValContext*>(ctx));
-        if (value.type.dims.empty()) emit("load");
+        if (value.type.dims.empty()) emit(Op::Load, {}, value.type);
         else if (origin) *origin = value;
         return value.type;
     }
@@ -455,7 +437,7 @@ Type Frontend::expression(Rule* ctx, Symbol* origin) {
         auto type = expression(child);
         if (op == "!") expect({"bool"}, type, ctx->getStart());
         else if (!type.numeric()) fail(ctx->getStart(), "unary '" + op + "' requires a numeric scalar");
-        if (op != "+") emit("unary " + op);
+        if (op != "+") emit(Op::Unary, op, type);
         return type;
     }
     return binary(ctx, static_cast<Rule*>(nodes[0]), nodes[1]->getText(), static_cast<Rule*>(nodes[2]));
@@ -466,12 +448,12 @@ Type Frontend::binary(Rule* ctx, Rule* left, const std::string& op, Rule* right)
     if (op == "&&" || op == "||") {
         expect({"bool"}, lhs, left->getStart());
         const auto skip = label(), end = label();
-        emit((op == "&&" ? "brfalse " : "brtrue ") + skip);
+        emit(op == "&&" ? Op::BrFalse : Op::BrTrue, skip);
         expect({"bool"}, expression(right), right->getStart());
-        emit("jump " + end);
-        emit("label " + skip);
+        emit(Op::Jump, end);
+        emit(Op::Label, skip);
         push({{"bool"}, op == "&&" ? "false" : "true"});
-        emit("label " + end);
+        emit(Op::Label, end);
         return {"bool"};
     }
     if (!lhs.numeric()) fail(ctx->getStart(), "operator '" + op + "' requires numeric scalar operands");
@@ -479,13 +461,13 @@ Type Frontend::binary(Rule* ctx, Rule* left, const std::string& op, Rule* right)
     if (op == "%" && !(lhs.scalar("int") || lhs.scalar("char"))) {
         fail(ctx->getStart(), "remainder requires integer operands");
     }
-    emit("binary " + op);
+    emit(Op::Binary, op, lhs);
     if (op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=") return {"bool"};
     return lhs;
 }
 
 } // namespace
 
-std::string compileProgram(P::CompUnitContext* tree) {
+ir::Program compileProgram(P::CompUnitContext* tree) {
     return Frontend().compile(tree);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CACT2Parser.h"
+#include "ir.h"
 
 #include <stdexcept>
 #include <string>
@@ -12,4 +13,4 @@ public:
                              ": error: " + message) {}
 };
 
-std::string compileProgram(CACT2Parser::CompUnitContext* tree);
+ir::Program compileProgram(CACT2Parser::CompUnitContext* tree);

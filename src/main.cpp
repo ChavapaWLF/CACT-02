@@ -8,6 +8,7 @@
 #include "CACTParser.h"
 #include "CACT2Lexer.h"
 #include "semantic.h"
+#include "rv64.h"
 
 namespace {
 
@@ -22,18 +23,26 @@ public:
 
 struct Options {
     std::string source, output;
-    bool syntaxOnly = false, emitIR = false;
+    bool syntaxOnly = false, emitIR = false, assembly = false;
+    int optimization = 0;
 
     bool parse(int argc, const char* argv[]) {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--syntax-only" && !syntaxOnly) syntaxOnly = true;
             else if (arg == "-emit-IR" && !emitIR) emitIR = true;
+            else if (arg == "-S" && !assembly) assembly = true;
+            else if (arg == "-O0" || arg == "-O1" || arg == "-O2") optimization = arg.back() - '0';
             else if (arg == "-o" && output.empty() && i + 1 < argc && argv[i + 1][0]) output = argv[++i];
             else if (!arg.empty() && arg.front() != '-' && source.empty()) source = arg;
             else return false;
         }
-        return !source.empty() && !(syntaxOnly && emitIR) && (output.empty() || emitIR);
+        if (source.empty() || (assembly && emitIR)) return false;
+        if (syntaxOnly) return !emitIR && !assembly && output.empty();
+        if (!emitIR && output.empty()) {
+            output = std::filesystem::path(source).filename().replace_extension(".s").string();
+        }
+        return true;
     }
 };
 
@@ -55,7 +64,8 @@ void parse(antlr4::ANTLRInputStream& input, Action action) {
 int main(int argc, const char* argv[]) {
     Options options;
     if (!options.parse(argc, argv)) {
-        std::cerr << "Usage: " << argv[0] << " <source.cact> [--syntax-only | -emit-IR [-o file]]\n";
+        std::cerr << "Usage: " << argv[0]
+                  << " <source.cact> [--syntax-only | -S | -emit-IR] [-O0|-O1|-O2] [-o file]\n";
         return 2;
     }
 
@@ -71,11 +81,14 @@ int main(int argc, const char* argv[]) {
             parse<CACTLexer, CACTParser>(input, [](auto*) {});
             return 0;
         }
-        std::string ir;
-        parse<CACT2Lexer, CACT2Parser>(input, [&](auto* tree) { ir = compileProgram(tree); });
-        if (!options.emitIR) return 0;
+        ir::Program program;
+        parse<CACT2Lexer, CACT2Parser>(input, [&](auto* tree) { program = compileProgram(tree); });
+        if (options.optimization > 0) {
+            for (auto& function : program.functions) ir::optimize(function);
+        }
+        const auto text = options.emitIR ? program.text() : emitAssembly(program, options.optimization);
         if (options.output.empty()) {
-            std::cout << ir << std::flush;
+            std::cout << text << std::flush;
             return std::cout ? 0 : 2;
         }
         std::error_code ec;
@@ -84,10 +97,11 @@ int main(int argc, const char* argv[]) {
             return 2;
         }
         std::ofstream output(options.output);
-        output << ir;
+        output << text;
         output.close();
         if (!output) {
-            std::cerr << options.output << ": error: cannot write IR\n";
+            std::cerr << options.output << ": error: cannot write "
+                      << (options.emitIR ? "IR" : "assembly") << '\n';
             return 2;
         }
         return 0;

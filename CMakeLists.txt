@@ -50,7 +50,7 @@ endfunction()
 
 add_antlr_grammar(cact_grammar CACT)
 add_antlr_grammar(pr2_grammar CACT2 "${CMAKE_CURRENT_SOURCE_DIR}/grammar/CACT.g4")
-add_executable(compiler src/main.cpp src/semantic.cpp)
+add_executable(compiler src/main.cpp src/semantic.cpp src/ir.cpp src/optimize.cpp src/rv64.cpp)
 target_link_libraries(compiler PRIVATE cact_grammar pr2_grammar)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(compiler PRIVATE -Wall -Wextra -Wpedantic)
@@ -76,5 +76,13 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_pr2.py"
                     --compiler $<TARGET_FILE:compiler> --interpreter "${CMAKE_CURRENT_BINARY_DIR}/interpreter"
                     --suite ${suite})
+    endforeach()
+    foreach(level O0 O1 O2)
+        foreach(suite functional regressions performance)
+            add_test(NAME pr3_${suite}_${level}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test/test_pr3.py"
+                        --compiler $<TARGET_FILE:compiler> --suite ${suite} --opt ${level})
+            set_tests_properties(pr3_${suite}_${level} PROPERTIES SKIP_RETURN_CODE 77)
+        endforeach()
     endforeach()
 endif()

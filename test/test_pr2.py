@@ -212,7 +212,8 @@ class Checks:
         if not match:
             raise ValueError(f"unknown sample name {path.name}")
         allowed = match[1] == "true"
-        verify(run([self.cc, path]), 0 if allowed else 1, error=None if allowed else ": error:")
+        verify(run([self.cc, path, "-o", self.temp / "sample.s"]),
+               0 if allowed else 1, error=None if allowed else ": error:")
 
     def reject(self, source, diagnostic):
         self.source.write_text(source)
@@ -236,7 +237,7 @@ class Checks:
         if self.ir.read_bytes() != emitted.stdout:
             raise AssertionError("stdout and file IR differ")
         verify(run([self.vm, self.ir]), 83)
-        verify(run([self.cc, self.source, "-o", self.ir]), 2, error="Usage:")
+        verify(run([self.cc, self.source, "-S", "-emit-IR", "-o", self.ir]), 2, error="Usage:")
         verify(run([self.cc, self.source, "-emit-IR", "-o", self.source]), 2, error="overwrite input")
         verify(run([self.cc, self.source, "-emit-IR", "-o", self.temp]), 2, error="cannot write IR")
         self.source.write_text("int main(){return missing;}")
